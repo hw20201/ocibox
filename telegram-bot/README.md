@@ -8,14 +8,34 @@
 - 依赖：`python-telegram-bot`（v20+，async）、`oci`（Oracle Cloud Python SDK）
 - 运行：`python3 bot.py`（只接受 owner 的消息，owner 由第一个发 /start 的用户锁定）
 
+## 多账号
+
+一个机器人管多个 OCI 账号。`config.json` 里用 `accounts` 列表，
+每个账号一个条目（`alias`、`user`、`tenancy`、`fingerprint`、
+`region`、`key_file`）；`telegram_token` 与 `ssh_pubkey` 放在顶层。
+当前是 3 个账号：`frankfurt`（法兰克福原账号）、`tokyo`、
+`tokyo-new`（东京新账号）。老式的扁平单账号配置也能读，
+会被当成一个 `frankfurt` 账号。
+
+- `/instances`、`/traffic`、`/quota`、`/balance`、`/volumes`
+  按账号分组显示，每个分组标账号别名。
+- 按名字或 IP 找机子时，会在全部账号里找；名字前加「账号:」
+  可以只在那个账号里找，例如 `/delete tokyo:158.179.191.110`。
+  如果两个账号里有同名或同 IP 的机子，机器人会拒绝操作、
+  列出来让你说得更具体，不会猜。
+- `/create`、`/routefix`、`/openports` 可以在命令后面加账号别名，
+  不加就先让你点按钮选账号。
+- 注意：东京那两台小机子在 OCI 里的显示名都是 `srv-main-4c78`，
+  光凭名字分不出来，用 IP 或 `tokyo:IP` 指名。
+
 ## 命令
 
 | 命令 | 说明 |
 | --- | --- |
-| /instances | 列出所有实例 |
-| /balance | 查试用金余额 |
-| /traffic | 查当月出站流量（免费 10TB/月） |
-| /create [核数] [内存GB] | 建一台 A1 大机子（确认后建，建好发 SSH 私钥 PEM） |
+| /instances | 列出所有实例（按账号分组） |
+| /balance | 查各账号试用金/费用 |
+| /traffic | 查各账号当月出站流量（免费 10TB/月） |
+| /create [核数] [内存GB] [账号] | 建一台 A1 大机子（先选账号、确认后建，建好发 SSH 私钥 PEM） |
 | /delete <名字或IP> | 删一台机子（确认） |
 | /start <名字或IP> | 开机 |
 | /stop <名字或IP> | 关机 |
@@ -26,10 +46,10 @@
 | /ipv6 [名字或IP] | 查机子的 IPv6（不填就是全部，只查不改） |
 | /ipv6 <名字或IP> on\|off | 给机子开启/关闭 IPv6（确认） |
 | /speed <名字或IP> on\|off | 开启/关闭 500Mbps 出站（NAT+负载均衡，确认） |
-| /routefix | 修复路由表、网关与安全列表（确认） |
-| /openports | 开放全部端口（替换现有安全列表规则，确认） |
-| /volumes | 管理引导卷（查看、分离、删除、扩容、清理闲置） |
-| /quota | 查看/注入/解除防扣费配额（确认） |
+| /routefix [账号] | 修复该账号的路由表、网关与安全列表（确认） |
+| /openports [账号] | 开放该账号的全部端口（替换现有安全列表规则，确认） |
+| /volumes | 管理各账号引导卷（查看、分离、删除、扩容、清理闲置） |
+| /quota | 查看/注入/解除各账号防扣费配额（确认） |
 | /help | 显示帮助 |
 
 所有写操作（换 IP、重装、开/关 IPv6、500M、修路由、开端口、删卷、配额）

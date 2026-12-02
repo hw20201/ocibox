@@ -48,13 +48,56 @@ logging.getLogger("telegram").setLevel(logging.WARNING)
 with open(CONFIG_PATH) as f:
     CFG = json.load(f)
 
-OCI_CONFIG = {
-    "user": CFG["oci_user"],
-    "tenancy": CFG["oci_tenancy"],
-    "fingerprint": CFG["oci_fingerprint"],
-    "region": CFG["oci_region"],
-    "key_file": CFG["oci_key_file"],
-}
+
+def _load_accounts():
+    """Load accounts. New format: {"accounts": [{alias, user, tenancy,
+    fingerprint, region, key_file}, ...]}. Old flat single-account format
+    is wrapped as alias "frankfurt"."""
+    raw = CFG.get("accounts")
+    if isinstance(raw, list) and raw:
+        out = []
+        for a in raw:
+            out.append({
+                "alias": a["alias"],
+                "user": a["user"],
+                "tenancy": a["tenancy"],
+                "fingerprint": a["fingerprint"],
+                "region": a["region"],
+                "key_file": a["key_file"],
+            })
+        return out
+    return [{
+        "alias": "frankfurt",
+        "user": CFG["oci_user"],
+        "tenancy": CFG["oci_tenancy"],
+        "fingerprint": CFG["oci_fingerprint"],
+        "region": CFG["oci_region"],
+        "key_file": CFG["oci_key_file"],
+    }]
+
+
+ACCOUNTS = _load_accounts()
+ACCOUNTS_BY_ALIAS = {a["alias"]: a for a in ACCOUNTS}
+
+
+def get_account(alias):
+    try:
+        return ACCOUNTS_BY_ALIAS[alias]
+    except KeyError:
+        raise ValueError("未知账号：%s" % alias)
+
+
+def _oci_cfg(acct):
+    """Strip the alias; return a plain OCI SDK config dict."""
+    return {
+        "user": acct["user"],
+        "tenancy": acct["tenancy"],
+        "fingerprint": acct["fingerprint"],
+        "region": acct["region"],
+        "key_file": acct["key_file"],
+    }
+
+
 SSH_PUBKEY = CFG.get("ssh_pubkey", "")
 KEYS_DIR = os.path.join(BASE, "keys")
 
@@ -126,25 +169,25 @@ def short_err(e):
     return s if len(s) <= 300 else s[:300] + "..."
 
 
-def _compute():
-    return oci.core.ComputeClient(OCI_CONFIG)
+def _compute(acct):
+    return oci.core.ComputeClient(_oci_cfg(acct))
 
 
-def _vcn():
-    return oci.core.VirtualNetworkClient(OCI_CONFIG)
+def _vcn(acct):
+    return oci.core.VirtualNetworkClient(_oci_cfg(acct))
 
 
-def list_instances_sync():
-    cc = _compute()
-    vcn = _vcn()
-    insts = [i for i in cc.list_instances(OCI_CONFIG["tenancy"]).data
+def list_instances_sync(acct):
+    cc = _compute(acct)
+    vcn = _vcn(acct)
+    insts = [i for i in cc.list_instances(acct["tenancy"]).data
              if i.lifecycle_state != "TERMINATED"]
     out = []
     for inst in insts:
         pub = "-"
         subnet_id = None
         try:
-            atts = cc.list_vnic_attachments(OCI_CONFIG["tenancy"], instance_id=inst.id).data
+            atts = cc.list_vnic_attachments(acct["tenancy"], instance_id=inst.id).data
             for att in atts:
                 v = vcn.get_vnic(att.vnic_id).data
                 subnet_id = v.subnet_id
@@ -156,6 +199,7 @@ def list_instances_sync():
         sc = inst.shape_config
         out.append({
             "id": inst.id,
+            "account": acct["alias"],
             "name": inst.display_name,
             "shape": inst.shape,
             "ocpus": sc.ocpus if sc else None,
@@ -169,9 +213,35 @@ def list_instances_sync():
     return out
 
 
+def list_all_instances_sync():
+    """List instances across all accounts. Each dict carries "account"."""
+    out = []
+    for acct in ACCOUNTS:
+        try:
+            out.extend(list_instances_sync(acct))
+        except Exception as e:
+            log.warning("list instances failed for account %s: %s", acct["alias"], e)
+    return out
+
+
 def find_instances_sync(query):
-    q = query.strip().lower()
-    cands = list_instances_sync()
+    """Search all accounts by name / id prefix / IP.
+
+    Prefix "alias:" restricts the search to one account, e.g. "tokyo:srv-main".
+    Returns matches, each carrying "account" (alias).
+    """
+    q = query.strip()
+    acct_filter = None
+    if ":" in q:
+        maybe_alias, _, rest = q.partition(":")
+        if maybe_alias in ACCOUNTS_BY_ALIAS and rest.strip():
+            acct_filter = maybe_alias
+            q = rest.strip()
+    q = q.lower()
+    if acct_filter:
+        cands = list_instances_sync(ACCOUNTS_BY_ALIAS[acct_filter])
+    else:
+        cands = list_all_instances_sync()
     return [c for c in cands
             if q in c["name"].lower()
             or c["id"].lower().startswith(q)
@@ -185,13 +255,13 @@ def _midnight_utc_str(d):
     return d.strftime("%Y-%m-%dT00:00:00.000Z")
 
 
-def balance_sync():
-    uc = oci.usage_api.UsageapiClient(OCI_CONFIG)
+def balance_sync(acct):
+    uc = oci.usage_api.UsageapiClient(_oci_cfg(acct))
     today = datetime.now(timezone.utc).date()
     end = datetime.combine(today + timedelta(days=1),
                            datetime.min.time(), tzinfo=timezone.utc)
     details = oci.usage_api.models.RequestSummarizedUsagesDetails(
-        tenant_id=OCI_CONFIG["tenancy"],
+        tenant_id=acct["tenancy"],
         time_usage_started=_midnight_utc_str(TRIAL_START),
         time_usage_ended=_midnight_utc_str(end),
         granularity="DAILY",
@@ -201,9 +271,9 @@ def balance_sync():
     return sum((it.computed_amount or 0.0) for it in resp.data.items)
 
 
-def create_instance_sync(cores, mem_gb):
-    cc = _compute()
-    insts = list_instances_sync()
+def create_instance_sync(acct, cores, mem_gb):
+    cc = _compute(acct)
+    insts = list_instances_sync(acct)
     tmpl = None
     for c in insts:
         if c["ip"] == NEW_MACHINE_IP:
@@ -223,7 +293,7 @@ def create_instance_sync(cores, mem_gb):
     priv_path, pubkey = generate_ssh_keypair(name)
     try:
         details = oci.core.models.LaunchInstanceDetails(
-            compartment_id=OCI_CONFIG["tenancy"],
+            compartment_id=acct["tenancy"],
             availability_domain=tmpl["ad"],
             shape="VM.Standard.A1.Flex",
             shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
@@ -257,27 +327,27 @@ def create_instance_sync(cores, mem_gb):
     return inst, priv_path, ssh_user
 
 
-def terminate_sync(instance_id):
-    _compute().terminate_instance(instance_id, preserve_boot_volume=False)
+def terminate_sync(acct, instance_id):
+    _compute(acct).terminate_instance(instance_id, preserve_boot_volume=False)
 
 
-def instance_action_sync(instance_id, action):
-    _compute().instance_action(instance_id, action)
+def instance_action_sync(acct, instance_id, action):
+    _compute(acct).instance_action(instance_id, action)
 
 
-def ipv6_for_instances_sync(instance_ids):
+def ipv6_for_instances_sync(acct, instance_ids):
     """Return {instance_id: [ipv6 addresses]} for the given instances.
 
     Read-only: lists IPv6 addresses assigned to each instance's VNICs.
     Does not create, modify or delete anything.
     """
-    cc = _compute()
-    vcn = _vcn()
+    cc = _compute(acct)
+    vcn = _vcn(acct)
     out = {}
     for iid in instance_ids:
         v6 = []
         try:
-            atts = cc.list_vnic_attachments(OCI_CONFIG["tenancy"], instance_id=iid).data
+            atts = cc.list_vnic_attachments(acct["tenancy"], instance_id=iid).data
             for att in atts:
                 try:
                     for ip6 in vcn.list_ipv6s(vnic_id=att.vnic_id).data:
@@ -326,44 +396,44 @@ zero analytics quotas in tenancy
 zero streaming quotas in tenancy"""
 
 
-def _vcn_client():
-    return oci.core.VirtualNetworkClient(OCI_CONFIG)
+def _vcn_client(acct):
+    return oci.core.VirtualNetworkClient(_oci_cfg(acct))
 
 
-def _block_client():
-    return oci.core.BlockstorageClient(OCI_CONFIG)
+def _block_client(acct):
+    return oci.core.BlockstorageClient(_oci_cfg(acct))
 
 
-def _nlb_client():
-    return oci.network_load_balancer.NetworkLoadBalancerClient(OCI_CONFIG)
+def _nlb_client(acct):
+    return oci.network_load_balancer.NetworkLoadBalancerClient(_oci_cfg(acct))
 
 
-def _first_vnic(instance_id):
+def _first_vnic(acct, instance_id):
     """返回实例第一块网卡的 (vnic_id, vnic 对象)。"""
-    cc = _compute()
-    atts = cc.list_vnic_attachments(OCI_CONFIG["tenancy"], instance_id=instance_id).data
+    cc = _compute(acct)
+    atts = cc.list_vnic_attachments(acct["tenancy"], instance_id=instance_id).data
     if not atts:
         raise RuntimeError("找不到该实例的网卡")
     vnic_id = atts[0].vnic_id
-    vnic = _vcn_client().get_vnic(vnic_id).data
+    vnic = _vcn_client(acct).get_vnic(vnic_id).data
     return vnic_id, vnic
 
 
-def _ensure_igw(vcn, vcn_id):
+def _ensure_igw(acct, vcn, vcn_id):
     """找一个可用的互联网网关，没有就新建一个，返回网关 OCID。"""
-    for g in vcn.list_internet_gateways(OCI_CONFIG["tenancy"], vcn_id=vcn_id).data:
+    for g in vcn.list_internet_gateways(acct["tenancy"], vcn_id=vcn_id).data:
         if g.lifecycle_state == "AVAILABLE" and g.is_enabled:
             return g.id
     igw = vcn.create_internet_gateway(oci.core.models.CreateInternetGatewayDetails(
-        compartment_id=OCI_CONFIG["tenancy"], vcn_id=vcn_id, is_enabled=True,
+        compartment_id=acct["tenancy"], vcn_id=vcn_id, is_enabled=True,
         display_name="ocibox-igw")).data
     return igw.id
 
 
-def change_ip_sync(instance_id):
+def change_ip_sync(acct, instance_id):
     """换公网 IP：解绑/删掉旧的临时公网 IP，再申请一个新的。返回新 IP。"""
-    vcn = _vcn_client()
-    vnic_id, _vnic = _first_vnic(instance_id)
+    vcn = _vcn_client(acct)
+    vnic_id, _vnic = _first_vnic(acct, instance_id)
     privs = vcn.list_private_ips(vnic_id=vnic_id).data
     if not privs:
         raise RuntimeError("找不到私网 IP")
@@ -385,14 +455,14 @@ def change_ip_sync(instance_id):
         except Exception:
             break
     resp = vcn.create_public_ip(oci.core.models.CreatePublicIpDetails(
-        compartment_id=OCI_CONFIG["tenancy"], lifetime="EPHEMERAL", private_ip_id=private_ip_id))
+        compartment_id=acct["tenancy"], lifetime="EPHEMERAL", private_ip_id=private_ip_id))
     return resp.data.ip_address
 
 
-def list_images_sync(shape):
+def list_images_sync(acct, shape):
     """列出某机型可用的官方镜像（去重，按发布时间倒序）。"""
-    cc = _compute()
-    imgs = cc.list_images(OCI_CONFIG["tenancy"], shape=shape,
+    cc = _compute(acct)
+    imgs = cc.list_images(acct["tenancy"], shape=shape,
                           sort_by="TIMECREATED", sort_order="DESC", limit=200).data
     seen = set()
     out = []
@@ -435,9 +505,9 @@ def build_reinstall_user_data(pubkey):
     return base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
 
 
-def reinstall_sync(instance_id, image_id, pubkey):
+def reinstall_sync(acct, instance_id, image_id, pubkey):
     """重装系统：换引导卷镜像（保留实例本身与网卡/IP），注入新的 SSH 公钥。"""
-    cc = _compute()
+    cc = _compute(acct)
     inst = cc.get_instance(instance_id).data
     metadata = dict(inst.metadata or {})
     metadata["ssh_authorized_keys"] = pubkey
@@ -469,10 +539,10 @@ def calc_subnet_ipv6_cidr(vcn_prefix, used_cidrs):
     return None
 
 
-def enable_ipv6_sync(instance_id):
+def enable_ipv6_sync(acct, instance_id):
     """给实例开启 IPv6：没有就给 VCN/子网配好前缀再分配地址。返回 IPv6 地址。"""
-    vcn = _vcn_client()
-    vnic_id, vnic = _first_vnic(instance_id)
+    vcn = _vcn_client(acct)
+    vnic_id, vnic = _first_vnic(acct, instance_id)
     for ip6 in vcn.list_ipv6s(vnic_id=vnic_id).data:
         if ip6.lifecycle_state == "AVAILABLE":
             return ip6.ip_address
@@ -495,7 +565,7 @@ def enable_ipv6_sync(instance_id):
     sub_cidrs = list(subnet.ipv6_cidr_blocks or [])
     if not sub_cidrs:
         used = set()
-        for s in vcn.list_subnets(OCI_CONFIG["tenancy"], vcn_id=subnet.vcn_id).data:
+        for s in vcn.list_subnets(acct["tenancy"], vcn_id=subnet.vcn_id).data:
             for c in (s.ipv6_cidr_blocks or []):
                 used.add(c)
         target = calc_subnet_ipv6_cidr(prefix, used)
@@ -514,7 +584,7 @@ def enable_ipv6_sync(instance_id):
             raise RuntimeError("为子网分配 IPv6 CIDR 超时，请稍后重试")
     try:
         rt_id = subnet.route_table_id or vcn_obj.default_route_table_id
-        igw_id = _ensure_igw(vcn, subnet.vcn_id)
+        igw_id = _ensure_igw(acct, vcn, subnet.vcn_id)
         rt = vcn.get_route_table(rt_id).data
         rules = list(rt.route_rules or [])
         if not any(getattr(r, "destination", None) == "::/0" for r in rules):
@@ -548,10 +618,10 @@ def enable_ipv6_sync(instance_id):
     return res.data.ip_address
 
 
-def disable_ipv6_sync(instance_id):
+def disable_ipv6_sync(acct, instance_id):
     """删除网卡上全部 IPv6 地址，返回删除个数。"""
-    vcn = _vcn_client()
-    vnic_id, _vnic = _first_vnic(instance_id)
+    vcn = _vcn_client(acct)
+    vnic_id, _vnic = _first_vnic(acct, instance_id)
     n = 0
     for ip6 in vcn.list_ipv6s(vnic_id=vnic_id).data:
         try:
@@ -561,18 +631,18 @@ def disable_ipv6_sync(instance_id):
             log.warning("delete ipv6 failed: %s", e)
     return n
 
-def speed500_enable_sync(instance_id):
+def speed500_enable_sync(acct, instance_id):
     """开启 500Mbps 出站：建 NAT 网关 + 路由表 + 负载均衡，网卡走 NAT 路由。
     返回组合 IP 字符串（NLB 的 IP 为 NAT 出口，原公网 IP 保留）。"""
-    cc = _compute()
-    vcn = _vcn_client()
-    nlb = _nlb_client()
-    tenancy = OCI_CONFIG["tenancy"]
+    cc = _compute(acct)
+    vcn = _vcn_client(acct)
+    nlb = _nlb_client(acct)
+    tenancy = acct["tenancy"]
     inst = cc.get_instance(instance_id).data
     shape = inst.shape or ""
     if not ("E2.1.Micro" in shape or "A1.Flex" in shape or "A1" in shape):
         raise RuntimeError("该实例不支持 500Mbps（仅 AMD Micro 和 ARM Flex 免费实例）")
-    vnic_id, vnic = _first_vnic(instance_id)
+    vnic_id, vnic = _first_vnic(acct, instance_id)
     subnet = vcn.get_subnet(vnic.subnet_id).data
     vcn_id = subnet.vcn_id
     nat = None
@@ -684,12 +754,12 @@ def speed500_enable_sync(instance_id):
     return pub + " (NAT) / " + orig_ip + " (原)"
 
 
-def speed500_disable_sync(instance_id):
+def speed500_disable_sync(acct, instance_id):
     """关闭 500Mbps：删掉关联的负载均衡，网卡恢复直连。返回原来的公网 IP。"""
-    vcn = _vcn_client()
-    nlb = _nlb_client()
-    tenancy = OCI_CONFIG["tenancy"]
-    vnic_id, vnic = _first_vnic(instance_id)
+    vcn = _vcn_client(acct)
+    nlb = _nlb_client(acct)
+    tenancy = acct["tenancy"]
+    vnic_id, vnic = _first_vnic(acct, instance_id)
     suffix = instance_id[-6:] if len(instance_id) > 6 else instance_id
     target = "nlb-500m-" + suffix
     try:
@@ -720,16 +790,16 @@ def speed500_disable_sync(instance_id):
             skip_source_dest_check=False, route_table_id=""))
     except Exception as e:
         log.warning("reset vnic warning: %s", e)
-    for c in list_instances_sync():
+    for c in list_instances_sync(acct):
         if c["id"] == instance_id:
             return c["ip"] if c["ip"] != "-" else "未分配 IP"
     return "未分配 IP"
 
 
-def routefix_sync():
+def routefix_sync(acct):
     """一键修复路由表：补互联网网关、默认路由 0.0.0.0/0、默认安全列表全放行。"""
-    vcn = _vcn_client()
-    tenancy = OCI_CONFIG["tenancy"]
+    vcn = _vcn_client(acct)
+    tenancy = acct["tenancy"]
     fixed_vcn = 0
     fixed_route = 0
     fixed_sl = 0
@@ -738,7 +808,7 @@ def routefix_sync():
         if v.lifecycle_state != "AVAILABLE":
             continue
         try:
-            igw_id = _ensure_igw(vcn, v.id)
+            igw_id = _ensure_igw(acct, vcn, v.id)
             rt = vcn.get_route_table(v.default_route_table_id).data
             rules = list(rt.route_rules or [])
             if not any(r.destination == "0.0.0.0/0" and r.network_entity_id == igw_id for r in rules):
@@ -782,12 +852,12 @@ def routefix_sync():
     return msg
 
 
-def openports_sync():
+def openports_sync(acct):
     """开放全部端口：把所有安全列表的出入站规则替换为 0.0.0.0/0 与 ::/0 全部放行。
     返回更新的安全列表个数。注意：会替换掉原有规则。"""
-    vcn = _vcn_client()
-    ident = oci.identity.IdentityClient(OCI_CONFIG)
-    tenancy = OCI_CONFIG["tenancy"]
+    vcn = _vcn_client(acct)
+    ident = oci.identity.IdentityClient(_oci_cfg(acct))
+    tenancy = acct["tenancy"]
     comp_ids = [tenancy]
     try:
         comps = ident.list_compartments(tenancy, compartment_id_in_subtree=True,
@@ -825,14 +895,14 @@ def openports_sync():
     return updated
 
 
-def boot_volumes_sync():
+def boot_volumes_sync(acct):
     """列出全部引导卷：名字、大小、状态、挂在哪台机子上。"""
-    cc = _compute()
-    bs = _block_client()
-    tenancy = OCI_CONFIG["tenancy"]
-    ident = oci.identity.IdentityClient(OCI_CONFIG)
+    cc = _compute(acct)
+    bs = _block_client(acct)
+    tenancy = acct["tenancy"]
+    ident = oci.identity.IdentityClient(_oci_cfg(acct))
     ads = [ad.name for ad in ident.list_availability_domains(tenancy).data]
-    names = {c["id"]: c["name"] for c in list_instances_sync()}
+    names = {c["id"]: c["name"] for c in list_instances_sync(acct)}
     out = []
     for ad in ads:
         atts = {}
@@ -845,6 +915,7 @@ def boot_volumes_sync():
             att = atts.get(bv.id)
             out.append({
                 "id": bv.id,
+                "account": acct["alias"],
                 "name": bv.display_name or "未命名",
                 "size": bv.size_in_gbs,
                 "state": bv.lifecycle_state,
@@ -856,45 +927,45 @@ def boot_volumes_sync():
     return out
 
 
-def detach_volume_sync(attachment_id):
-    _compute().detach_boot_volume(attachment_id)
+def detach_volume_sync(acct, attachment_id):
+    _compute(acct).detach_boot_volume(attachment_id)
     return True
 
 
-def delete_volume_sync(volume_id):
-    _block_client().delete_boot_volume(volume_id)
+def delete_volume_sync(acct, volume_id):
+    _block_client(acct).delete_boot_volume(volume_id)
     return True
 
 
-def expand_volume_sync(volume_id, size_gb):
-    _block_client().update_boot_volume(
+def expand_volume_sync(acct, volume_id, size_gb):
+    _block_client(acct).update_boot_volume(
         volume_id, oci.core.models.UpdateBootVolumeDetails(size_in_gbs=size_gb))
     return True
 
 
-def clean_volumes_sync():
+def clean_volumes_sync(acct):
     """删除全部未挂载且状态为 AVAILABLE 的孤立引导卷，返回删除个数。"""
     deleted = 0
-    for bv in boot_volumes_sync():
+    for bv in boot_volumes_sync(acct):
         if not bv["attached_to"] and str(bv["state"]).upper() == "AVAILABLE":
             try:
-                delete_volume_sync(bv["id"])
+                delete_volume_sync(acct, bv["id"])
                 deleted += 1
             except Exception as e:
                 log.warning("clean volume %s failed: %s", bv["id"], e)
     return deleted
 
 
-def traffic_sync():
+def traffic_sync(acct):
     """当月出站流量（GB），监控接口 oci_vcn 的 VnicToNetworkBytes 求和。失败返回 -1。"""
-    ident = oci.identity.IdentityClient(OCI_CONFIG)
-    tenancy = OCI_CONFIG["tenancy"]
+    ident = oci.identity.IdentityClient(_oci_cfg(acct))
+    tenancy = acct["tenancy"]
     try:
         regions = [r.region_name for r in ident.list_region_subscriptions(tenancy).data]
     except Exception:
-        regions = [OCI_CONFIG["region"]]
+        regions = [acct["region"]]
     if not regions:
-        regions = [OCI_CONFIG["region"]]
+        regions = [acct["region"]]
     now = datetime.now(timezone.utc)
     start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     total = 0.0
@@ -903,7 +974,7 @@ def traffic_sync():
     for region in regions:
         for attempt in range(3):
             try:
-                mc = oci.monitoring.MonitoringClient({**OCI_CONFIG, "region": region})
+                mc = oci.monitoring.MonitoringClient({**_oci_cfg(acct), "region": region})
                 resp = mc.summarize_metrics_data(
                     tenancy,
                     oci.monitoring.models.SummarizeMetricsDataDetails(
@@ -927,22 +998,22 @@ def traffic_sync():
     return total / (1024.0 ** 3)
 
 
-def quota_status_sync():
+def quota_status_sync(acct):
     """防扣费配额策略是否已注入。"""
-    qc = oci.limits.QuotasClient(OCI_CONFIG)
-    for q in qc.list_quotas(OCI_CONFIG["tenancy"]).data:
+    qc = oci.limits.QuotasClient(_oci_cfg(acct))
+    for q in qc.list_quotas(acct["tenancy"]).data:
         if q.name == "Strict_Always_Free_Quota":
             return {"exists": True, "id": q.id, "state": q.lifecycle_state}
     return {"exists": False}
 
 
-def quota_inject_sync():
+def quota_inject_sync(acct):
     """注入防扣费配额：只允许免费层资源，其他付费资源会被配额拦住。"""
-    qc = oci.limits.QuotasClient(OCI_CONFIG)
-    tenancy = OCI_CONFIG["tenancy"]
-    region = OCI_CONFIG["region"]
+    qc = oci.limits.QuotasClient(_oci_cfg(acct))
+    tenancy = acct["tenancy"]
+    region = acct["region"]
     try:
-        st = quota_status_sync()
+        st = quota_status_sync(acct)
         if st["exists"]:
             qc.delete_quota(st["id"])
     except Exception as e:
@@ -959,27 +1030,27 @@ def quota_inject_sync():
     return True
 
 
-def quota_delete_sync():
+def quota_delete_sync(acct):
     """解除防扣费配额锁定。"""
-    qc = oci.limits.QuotasClient(OCI_CONFIG)
-    st = quota_status_sync()
+    qc = oci.limits.QuotasClient(_oci_cfg(acct))
+    st = quota_status_sync(acct)
     if not st["exists"]:
         return False
     qc.delete_quota(st["id"])
     return True
 
 
-def _rename_sync(instance_id, new_name):
-    _compute().update_instance(
+def _rename_sync(acct, instance_id, new_name):
+    _compute(acct).update_instance(
         instance_id, oci.core.models.UpdateInstanceDetails(display_name=new_name))
     return True
 
 HELP_TEXT = (
-    "甲骨文管机机器人\n\n"
-    "/instances — 列出所有实例\n"
-    "/balance — 查试用金余额\n"
-    "/traffic — 查当月出站流量（免费 10TB/月）\n"
-    "/create [核数] [内存GB] — 建一台 A1 大机子（不填默认拉满可用额度），会先让你确认，建好后把 SSH 私钥（PEM 文件）发给你\n"
+    "甲骨文管机机器人（3 个账号：frankfurt / tokyo / tokyo-new）\n\n"
+    "/instances — 列出所有实例（按账号分组）\n"
+    "/balance — 查各账号试用金/费用\n"
+    "/traffic — 查各账号当月出站流量（免费 10TB/月）\n"
+    "/create [核数] [内存GB] [账号] — 建一台 A1 大机子（不填默认拉满可用额度），会先让你选账号、再确认，建好后把 SSH 私钥（PEM 文件）发给你\n"
     "/delete <名字或IP> — 删一台机子（会先让你确认）\n"
     "/start <名字或IP> — 开机\n"
     "/stop <名字或IP> — 关机\n"
@@ -990,12 +1061,13 @@ HELP_TEXT = (
     "/ipv6 [名字或IP] — 查机子的 IPv6 地址（不填就是全部，只查不改）\n"
     "/ipv6 <名字或IP> on|off — 给机子开启/关闭 IPv6\n"
     "/speed <名字或IP> on|off — 开启/关闭 500Mbps 出站（NAT+负载均衡）\n"
-    "/routefix — 修复路由表、网关与安全列表\n"
-    "/openports — 开放全部端口（会替换现有安全列表规则，先确认）\n"
-    "/volumes — 管理引导卷（查看、分离、删除、扩容、清理闲置）\n"
-    "/quota — 查看/注入/解除防扣费配额\n"
+    "/routefix [账号] — 修复该账号的路由表、网关与安全列表\n"
+    "/openports [账号] — 开放该账号的全部端口（会替换现有安全列表规则，先确认）\n"
+    "/volumes — 管理各账号引导卷（查看、分离、删除、扩容、清理闲置）\n"
+    "/quota — 查看/注入/解除各账号防扣费配额\n"
     "/help — 显示这个帮助\n\n"
-    "试用金 €250，2026-11-28 到期，建的大机子记得在到期前删掉。"
+    "名字前面加「账号:」可以只在那个账号里找，例如 /delete tokyo:srv-main。\n"
+    "试用金 €250（法兰克福），2026-11-28 到期，建的大机子记得在到期前删掉。"
 )
 
 
@@ -1028,49 +1100,92 @@ async def cmd_instances(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     msg = await update.message.reply_text("正在查实例…")
     try:
-        insts = await asyncio.to_thread(list_instances_sync)
+        insts = await asyncio.to_thread(list_all_instances_sync)
     except Exception as e:
         await msg.edit_text("查询失败：%s" % short_err(e))
         return
     if not insts:
-        await msg.edit_text("账号下没有实例。")
+        await msg.edit_text("三个账号下都没有实例。")
         return
-    await msg.edit_text("实例列表（法兰克福）：\n\n" +
-                        "\n\n".join(fmt_instance(c) for c in insts))
+    groups = []
+    for acct in ACCOUNTS:
+        mine = [c for c in insts if c["account"] == acct["alias"]]
+        if not mine:
+            continue
+        groups.append("【%s】（%d 台）\n\n%s" % (
+            acct["alias"], len(mine),
+            "\n\n".join(fmt_instance(c) for c in mine)))
+    await msg.edit_text("实例列表：\n\n" + "\n\n".join(groups))
 
 
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_owner(update):
         await deny(update)
         return
-    msg = await update.message.reply_text("正在查试用金…")
+    msg = await update.message.reply_text("正在查各账号费用…")
+    lines = []
+    for acct in ACCOUNTS:
+        try:
+            used = await asyncio.to_thread(balance_sync, acct)
+        except Exception as e:
+            lines.append("【%s】查询失败：%s" % (acct["alias"], short_err(e)))
+            continue
+        if acct["alias"] == "frankfurt":
+            remaining = TRIAL_TOTAL_EUR - used
+            lines.append(
+                "【frankfurt】试用金\n总额：€%.2f\n已用：€%.2f\n剩余：€%.2f\n到期：%s"
+                % (TRIAL_TOTAL_EUR, used, remaining, TRIAL_EXPIRY))
+        else:
+            lines.append("【%s】自 2026-10-30 起累计费用：€%.2f"
+                         % (acct["alias"], used))
+    await msg.edit_text("\n\n".join(lines) + "\n\n（账单数据约延迟一天）")
+
+
+async def _create_defaults(acct):
+    """(avail_cores, avail_mem) for one account, from its A1 instances."""
+    insts = await asyncio.to_thread(list_instances_sync, acct)
+    used_cores = sum(c["ocpus"] or 0 for c in insts if c["shape"] == "VM.Standard.A1.Flex")
+    used_mem = sum(c["mem"] or 0 for c in insts if c["shape"] == "VM.Standard.A1.Flex")
+    return max(0, A1_CORE_CAP - used_cores), max(0, A1_MEM_CAP_GB - used_mem)
+
+
+async def _create_confirm_view(acct, cores, mem):
+    """Return (text, keyboard) for the create-confirm screen, or (error, None)."""
     try:
-        used = await asyncio.to_thread(balance_sync)
+        avail_cores, avail_mem = await _create_defaults(acct)
     except Exception as e:
-        await msg.edit_text("查询失败：%s" % short_err(e))
-        return
-    remaining = TRIAL_TOTAL_EUR - used
-    await msg.edit_text(
-        "试用金\n总额：€%.2f\n已用：€%.2f\n剩余：€%.2f\n到期：%s\n\n（账单数据约延迟一天）"
-        % (TRIAL_TOTAL_EUR, used, remaining, TRIAL_EXPIRY))
+        return "查实例失败：%s" % short_err(e), None
+    if cores <= 0 or mem <= 0:
+        return ("可用额度不够了（%s 剩余 %d 核 / %dGB）。"
+                % (acct["alias"], avail_cores, avail_mem)), None
+    if cores > avail_cores or mem > avail_mem:
+        return ("超额度了：%s 现在剩余 %d 核 / %dGB，你要 %d 核 / %dGB。"
+                % (acct["alias"], avail_cores, avail_mem, cores, mem)), None
+    if mem < cores or mem > 64 * cores:
+        return "内存要在每核 1~64GB 之间。", None
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ 确认创建", callback_data="create_ok:%s:%d:%d" % (acct["alias"], cores, mem)),
+        InlineKeyboardButton("❌ 取消", callback_data="create_no"),
+    ]])
+    text = ("准备新建 A1 实例：\n账号：%s\n核数：%d 核\n内存：%dGB\n镜像：跟现有机器一样\n"
+            "启动盘：90GB\n区域：%s\n\n建好后会把这台机子的 SSH 私钥（PEM 文件）发给你，凭它登录，妥善保存。\n确认创建吗？"
+            % (acct["alias"], cores, mem, acct["region"]))
+    return text, kb
 
 
 async def cmd_create(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_owner(update):
         await deny(update)
         return
-    args = context.args
-    try:
-        insts = await asyncio.to_thread(list_instances_sync)
-    except Exception as e:
-        await update.message.reply_text("查实例失败：%s" % short_err(e))
-        return
-    used_cores = sum(c["ocpus"] or 0 for c in insts if c["shape"] == "VM.Standard.A1.Flex")
-    used_mem = sum(c["mem"] or 0 for c in insts if c["shape"] == "VM.Standard.A1.Flex")
-    avail_cores = max(0, A1_CORE_CAP - used_cores)
-    avail_mem = max(0, A1_MEM_CAP_GB - used_mem)
-    cores = avail_cores
-    mem = min(6 * cores, avail_mem) if cores else 0
+    args = list(context.args)
+    alias = None
+    for a in args:
+        if a in ACCOUNTS_BY_ALIAS:
+            alias = a
+            args.remove(a)
+            break
+    cores = None
+    mem = None
     if len(args) >= 1:
         try:
             cores = int(args[0])
@@ -1083,28 +1198,35 @@ async def cmd_create(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await update.message.reply_text("内存要填数字（GB），例如：/create 8 48")
             return
-    if cores <= 0 or mem <= 0:
+    if alias is None:
+        rows = []
+        for acct in ACCOUNTS:
+            rows.append([InlineKeyboardButton(
+                "🖥️ %s（%s）" % (acct["alias"], acct["region"]),
+                callback_data="create_pick:%s:%s:%s" % (
+                    acct["alias"],
+                    "" if cores is None else str(cores),
+                    "" if mem is None else str(mem)))])
+        rows.append([InlineKeyboardButton("❌ 取消", callback_data="create_no")])
         await update.message.reply_text(
-            "可用额度不够了（剩余 %d 核 / %dGB）。先删掉新机（130.61.117.250）再建。"
-            % (avail_cores, avail_mem))
+            "要在哪個账号建 A1 大机子？%s" % (
+                "（%d 核 / %dGB）" % (cores, mem) if cores and mem else ""),
+            reply_markup=InlineKeyboardMarkup(rows))
         return
-    if cores > avail_cores or mem > avail_mem:
-        await update.message.reply_text(
-            "超额度了：现在剩余 %d 核 / %dGB，你要 %d 核 / %dGB。\n"
-            "想建更大的，先用 /delete 删掉新机（130.61.117.250）腾出 2 核 / 12GB。"
-            % (avail_cores, avail_mem, cores, mem))
+    acct = get_account(alias)
+    if cores is None or mem is None:
+        try:
+            avail_cores, avail_mem = await _create_defaults(acct)
+        except Exception as e:
+            await update.message.reply_text("查实例失败：%s" % short_err(e))
+            return
+        cores = avail_cores
+        mem = min(6 * cores, avail_mem) if cores else 0
+    text, kb = await _create_confirm_view(acct, cores, mem)
+    if kb is None:
+        await update.message.reply_text(text)
         return
-    if mem < cores or mem > 64 * cores:
-        await update.message.reply_text("内存要在每核 1~64GB 之间。")
-        return
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ 确认创建", callback_data="create_ok:%d:%d" % (cores, mem)),
-        InlineKeyboardButton("❌ 取消", callback_data="create_no"),
-    ]])
-    await update.message.reply_text(
-        "准备新建 A1 实例：\n核数：%d 核\n内存：%dGB\n镜像：跟现有机器一样\n"
-        "启动盘：90GB\n区域：法兰克福\n\n建好后会把这台机子的 SSH 私钥（PEM 文件）发给你，凭它登录，妥善保存。费用从试用金扣（总额 €250，11月28日到期）。\n确认创建吗？"
-        % (cores, mem), reply_markup=kb)
+    await update.message.reply_text(text, reply_markup=kb)
 
 
 async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1125,11 +1247,11 @@ async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if len(hits) > 1:
         await update.message.reply_text("匹配到多个：\n" + "\n".join(
-            "%s（%s）" % (c["name"], c["ip"]) for c in hits) + "\n请说得更具体一点。")
+            "%s（%s）[%s]" % (c["name"], c["ip"], c["account"]) for c in hits) + "\n请说得更具体一点。")
         return
     c = hits[0]
     token = secrets.token_hex(4)
-    PENDING_DELETES[token] = c["id"]
+    PENDING_DELETES[token] = {"acct": c["account"], "id": c["id"]}
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ 确认删除", callback_data="delete_ok:%s" % token),
         InlineKeyboardButton("❌ 取消", callback_data="delete_no"),
@@ -1157,11 +1279,11 @@ async def cmd_power(update: Update, context: ContextTypes.DEFAULT_TYPE, action):
         await update.message.reply_text("没找到匹配「%s」的实例。" % query)
         return
     if len(hits) > 1:
-        await update.message.reply_text("匹配到多个，请说得更具体一点。")
+        await update.message.reply_text("匹配到多个，请说得更具体一点（名字前加「账号:」，例如 tokyo:名字）。")
         return
     c = hits[0]
     try:
-        await asyncio.to_thread(instance_action_sync, c["id"], action)
+        await asyncio.to_thread(instance_action_sync, get_account(c["account"]), c["id"], action)
     except Exception as e:
         await update.message.reply_text("操作失败：%s" % short_err(e))
         return
@@ -1182,7 +1304,7 @@ async def _resolve_one(update, query):
         return None, "没找到匹配「%s」的实例。" % query
     if len(hits) > 1:
         return None, "匹配到多个：\n" + "\n".join(
-            "%s（%s）" % (c["name"], c["ip"]) for c in hits) + "\n请说得更具体一点。"
+            "%s（%s）[%s]" % (c["name"], c["ip"], c["account"]) for c in hits) + "\n请说得更具体一点。"
     return hits[0], None
 
 
@@ -1198,7 +1320,7 @@ async def cmd_changeip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(err)
         return
     tok = secrets.token_hex(4)
-    PENDING[tok] = {"kind": "changeip", "id": c["id"], "name": c["name"], "ip": c["ip"]}
+    PENDING[tok] = {"kind": "changeip", "acct": c["account"], "id": c["id"], "name": c["name"], "ip": c["ip"]}
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ 确认更换", callback_data="cip_ok:" + tok),
         InlineKeyboardButton("❌ 取消", callback_data="cip_no"),
@@ -1220,7 +1342,7 @@ async def cmd_reboot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(err)
         return
     try:
-        await asyncio.to_thread(instance_action_sync, c["id"], "SOFTRESET")
+        await asyncio.to_thread(instance_action_sync, get_account(c["account"]), c["id"], "SOFTRESET")
     except Exception as e:
         await update.message.reply_text("重启失败：%s" % short_err(e))
         return
@@ -1244,7 +1366,7 @@ async def cmd_rename(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(err)
         return
     try:
-        await asyncio.to_thread(_rename_sync, c["id"], new_name)
+        await asyncio.to_thread(_rename_sync, get_account(c["account"]), c["id"], new_name)
     except Exception as e:
         await update.message.reply_text("重命名失败：%s" % short_err(e))
         return
@@ -1264,7 +1386,7 @@ async def cmd_reinstall(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     msg = await update.message.reply_text("正在查该机型的可选镜像…")
     try:
-        images = await asyncio.to_thread(list_images_sync, c["shape"])
+        images = await asyncio.to_thread(list_images_sync, get_account(c["account"]), c["shape"])
     except Exception as e:
         await msg.edit_text("查镜像失败：%s" % short_err(e))
         return
@@ -1272,7 +1394,7 @@ async def cmd_reinstall(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text("没找到该机型可用的官方镜像。")
         return
     tok = secrets.token_hex(4)
-    PENDING[tok] = {"kind": "reinst", "id": c["id"], "name": c["name"], "images": images[:8]}
+    PENDING[tok] = {"kind": "reinst", "acct": c["account"], "id": c["id"], "name": c["name"], "images": images[:8]}
     rows = []
     for i, img in enumerate(images[:8]):
         rows.append([InlineKeyboardButton("🐧 " + img["display"],
@@ -1304,7 +1426,7 @@ async def _reinstall_execute(q, tok):
         await q.edit_message_text("生成 SSH 密钥失败：%s" % short_err(e))
         return
     try:
-        await asyncio.to_thread(reinstall_sync, p["id"], img["id"], pubkey)
+        await asyncio.to_thread(reinstall_sync, get_account(p["acct"]), p["id"], img["id"], pubkey)
     except Exception as e:
         try:
             os.remove(priv_path)
@@ -1344,7 +1466,7 @@ async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(err)
         return
     tok = secrets.token_hex(4)
-    PENDING[tok] = {"kind": "speed", "id": c["id"], "name": c["name"], "action": action}
+    PENDING[tok] = {"kind": "speed", "acct": c["account"], "id": c["id"], "name": c["name"], "action": action}
     verb = "开启" if action == "on" else "关闭"
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ 确认%s" % verb, callback_data="spd_ok:" + tok),
@@ -1362,12 +1484,27 @@ async def cmd_routefix(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_owner(update):
         await deny(update)
         return
+    alias = None
+    for a in context.args:
+        if a in ACCOUNTS_BY_ALIAS:
+            alias = a
+            break
+    if alias is None:
+        rows = []
+        for acct in ACCOUNTS:
+            rows.append([InlineKeyboardButton(
+                "🖥️ %s（%s）" % (acct["alias"], acct["region"]),
+                callback_data="rt_pick:" + acct["alias"])])
+        rows.append([InlineKeyboardButton("❌ 取消", callback_data="rt_no")])
+        await update.message.reply_text(
+            "要修复哪個账号的路由表？", reply_markup=InlineKeyboardMarkup(rows))
+        return
     kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ 确认修复", callback_data="rt_ok"),
+        InlineKeyboardButton("✅ 确认修复", callback_data="rt_ok:" + alias),
         InlineKeyboardButton("❌ 取消", callback_data="rt_no"),
     ]])
     await update.message.reply_text(
-        "确认一键修复路由表吗？\n\n会检查每个 VCN：没有互联网网关就新建一个，默认路由表补上 0.0.0.0/0 走网关，默认安全列表补上 0.0.0.0/0 全部放行。",
+        "确认一键修复【%s】的路由表吗？\n\n会检查每个 VCN：没有互联网网关就新建一个，默认路由表补上 0.0.0.0/0 走网关，默认安全列表补上 0.0.0.0/0 全部放行。" % alias,
         reply_markup=kb)
 
 
@@ -1375,34 +1512,59 @@ async def cmd_openports(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_owner(update):
         await deny(update)
         return
+    alias = None
+    for a in context.args:
+        if a in ACCOUNTS_BY_ALIAS:
+            alias = a
+            break
+    if alias is None:
+        rows = []
+        for acct in ACCOUNTS:
+            rows.append([InlineKeyboardButton(
+                "🖥️ %s（%s）" % (acct["alias"], acct["region"]),
+                callback_data="op_pick:" + acct["alias"])])
+        rows.append([InlineKeyboardButton("❌ 取消", callback_data="op_no")])
+        await update.message.reply_text(
+            "要开放哪個账号的全部端口？", reply_markup=InlineKeyboardMarkup(rows))
+        return
     kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ 确认放行", callback_data="op_ok"),
+        InlineKeyboardButton("✅ 确认放行", callback_data="op_ok:" + alias),
         InlineKeyboardButton("❌ 取消", callback_data="op_no"),
     ]])
     await update.message.reply_text(
-        "确认开放全部端口吗？\n\n⚠️ 会把所有安全列表的出入站规则替换成 0.0.0.0/0 与 ::/0 全部放行，原来的自定义规则会被覆盖。",
+        "确认开放【%s】的全部端口吗？\n\n⚠️ 会把该账号所有安全列表的出入站规则替换成 0.0.0.0/0 与 ::/0 全部放行，原来的自定义规则会被覆盖。" % alias,
         reply_markup=kb)
 
 
 async def _volumes_list_view():
     """返回（引导卷列表文本，键盘）。"""
-    vols = await asyncio.to_thread(boot_volumes_sync)
+    vols = []
+    for acct in ACCOUNTS:
+        try:
+            vols.extend(await asyncio.to_thread(boot_volumes_sync, acct))
+        except Exception as e:
+            log.warning("list volumes failed for account %s: %s", acct["alias"], e)
     if not vols:
-        return "💿 当前账号下没有引导卷。", InlineKeyboardMarkup([[
+        return "💿 三个账号下都没有引导卷。", InlineKeyboardMarkup([[
             InlineKeyboardButton("🔄 刷新", callback_data="vol_list")]])
     lines = ["💿 【引导卷】（共 %d 个）\n" % len(vols)]
     rows = []
-    for v in vols:
-        tok = secrets.token_hex(4)
-        PENDING[tok] = {"kind": "vol", "id": v["id"], "name": v["name"],
-                        "size": v["size"], "state": v["state"],
-                        "attachment_id": v["attachment_id"],
-                        "attached_to": v["attached_to"]}
-        where = ("挂在 %s" % v["attached_to"]) if v["attached_to"] else "闲置"
-        lines.append("• %s — %sGB · %s · %s" % (v["name"], v["size"], v["state"], where))
-        rows.append([InlineKeyboardButton(
-            "💿 %s（%sGB · %s）" % (v["name"][:18], v["size"], "闲置" if not v["attached_to"] else "已挂载"),
-            callback_data="vol_sel:" + tok)])
+    for acct in ACCOUNTS:
+        mine = [v for v in vols if v["account"] == acct["alias"]]
+        if not mine:
+            continue
+        lines.append("【%s】（%d 个）" % (acct["alias"], len(mine)))
+        for v in mine:
+            tok = secrets.token_hex(4)
+            PENDING[tok] = {"kind": "vol", "acct": v["account"], "id": v["id"], "name": v["name"],
+                            "size": v["size"], "state": v["state"],
+                            "attachment_id": v["attachment_id"],
+                            "attached_to": v["attached_to"]}
+            where = ("挂在 %s" % v["attached_to"]) if v["attached_to"] else "闲置"
+            lines.append("• %s — %sGB · %s · %s" % (v["name"], v["size"], v["state"], where))
+            rows.append([InlineKeyboardButton(
+                "💿 %s（%sGB · %s）" % (v["name"][:18], v["size"], "闲置" if not v["attached_to"] else "已挂载"),
+                callback_data="vol_sel:" + tok)])
     rows.append([InlineKeyboardButton("🧹 清理全部闲置卷", callback_data="vol_clean"),
                  InlineKeyboardButton("🔄 刷新", callback_data="vol_list")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
@@ -1454,45 +1616,43 @@ async def cmd_traffic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_owner(update):
         await deny(update)
         return
-    msg = await update.message.reply_text("正在查当月出站流量…")
-    try:
-        gb = await asyncio.to_thread(traffic_sync)
-    except Exception as e:
-        await msg.edit_text("查询失败：%s" % short_err(e))
-        return
-    if gb < 0:
-        await msg.edit_text("流量查询失败（监控接口没返回数据），稍后再试。")
-        return
-    pct = gb / 10240 * 100
-    warn = "\n⚠️ 快到免费额度了，注意用量。" if pct >= 90 else "\n在免费额度内。"
-    await msg.edit_text(
-        "📊 当月出站流量（全部区域合计）\n\n已用：%.2f GB\n免费额度：10240 GB（10TB/月）\n占比：%.1f%%%s"
-        % (gb, pct, warn))
+    msg = await update.message.reply_text("正在查各账号当月出站流量…")
+    lines = ["📊 当月出站流量（各账号）\n"]
+    for acct in ACCOUNTS:
+        try:
+            gb = await asyncio.to_thread(traffic_sync, acct)
+        except Exception as e:
+            lines.append("【%s】查询失败：%s" % (acct["alias"], short_err(e)))
+            continue
+        if gb < 0:
+            lines.append("【%s】查询失败（监控接口没返回数据）。" % acct["alias"])
+            continue
+        pct = gb / 10240 * 100
+        warn = " ⚠️ 快到免费额度了，注意用量。" if pct >= 90 else ""
+        lines.append("【%s】已用：%.2f GB / 10240 GB（%.1f%%%s）" % (acct["alias"], gb, pct, warn))
+    await msg.edit_text("\n".join(lines))
 
 
 async def cmd_quota(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_owner(update):
         await deny(update)
         return
-    msg = await update.message.reply_text("正在查配额策略…")
-    try:
-        st = await asyncio.to_thread(quota_status_sync)
-    except Exception as e:
-        await msg.edit_text("查询失败：%s" % short_err(e))
-        return
-    if st["exists"]:
-        text = ("🛡️ 防扣费配额：已注入\n"
-                "策略名：Strict_Always_Free_Quota\n"
-                "状态：%s\n\n"
-                "只允许免费层资源（A1 4核/24G、200GB 存储等），其他付费资源会被配额拦住。" % st["state"])
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔓 解除配额锁定", callback_data="q_del")]])
-    else:
-        text = ("🛡️ 防扣费配额：未注入\n\n"
-                "注入后只允许免费层资源，其他付费资源会被配额拦住，防止意外扣费。")
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🛡️ 注入防扣费配额", callback_data="q_inj")]])
-    await msg.edit_text(text, reply_markup=kb)
+    msg = await update.message.reply_text("正在查各账号配额策略…")
+    lines = ["🛡️ 防扣费配额（各账号）\n"]
+    rows = []
+    for acct in ACCOUNTS:
+        try:
+            st = await asyncio.to_thread(quota_status_sync, acct)
+        except Exception as e:
+            lines.append("【%s】查询失败：%s" % (acct["alias"], short_err(e)))
+            continue
+        if st["exists"]:
+            lines.append("【%s】已注入（状态：%s），只允许免费层资源。" % (acct["alias"], st["state"]))
+            rows.append([InlineKeyboardButton("🔓 %s 解除配额锁定" % acct["alias"], callback_data="q_del:" + acct["alias"])])
+        else:
+            lines.append("【%s】未注入。注入后只允许免费层资源，防止意外扣费。" % acct["alias"])
+            rows.append([InlineKeyboardButton("🛡️ %s 注入防扣费配额" % acct["alias"], callback_data="q_inj:" + acct["alias"])])
+    await msg.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_ipv6(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1511,7 +1671,7 @@ async def cmd_ipv6(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(err)
             return
         tok = secrets.token_hex(4)
-        PENDING[tok] = {"kind": "ipv6", "id": c["id"], "name": c["name"], "action": action}
+        PENDING[tok] = {"kind": "ipv6", "acct": c["account"], "id": c["id"], "name": c["name"], "action": action}
         verb = "开启" if action == "on" else "关闭"
         kb = InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ 确认%s" % verb, callback_data="v6_ok:" + tok),
@@ -1534,12 +1694,16 @@ async def cmd_ipv6(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             if len(targets) > 1:
                 await msg.edit_text("匹配到多个：\n" + "\n".join(
-                    "%s（%s）" % (c["name"], c["ip"]) for c in targets) + "\n请说得更具体一点。")
+                    "%s（%s）[%s]" % (c["name"], c["ip"], c["account"]) for c in targets) + "\n请说得更具体一点。")
                 return
         else:
-            targets = await asyncio.to_thread(list_instances_sync)
-        v6map = await asyncio.to_thread(
-            ipv6_for_instances_sync, [c["id"] for c in targets])
+            targets = await asyncio.to_thread(list_all_instances_sync)
+        v6map = {}
+        for acct in ACCOUNTS:
+            ids = [c["id"] for c in targets if c["account"] == acct["alias"]]
+            if not ids:
+                continue
+            v6map.update(await asyncio.to_thread(ipv6_for_instances_sync, acct, ids))
     except Exception as e:
         await msg.edit_text("查询失败：%s" % short_err(e))
         return
@@ -1551,10 +1715,10 @@ async def cmd_ipv6(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for c in targets:
         v6 = v6map.get(c["id"], [])
         if v6:
-            lines.append("• %s（%s）\n  IPv6：%s" % (c["name"], c["ip"], "\n  IPv6：".join(v6)))
+            lines.append("• %s（%s）[%s]\n  IPv6：%s" % (c["name"], c["ip"], c["account"], "\n  IPv6：".join(v6)))
         else:
             any_missing = True
-            lines.append("• %s（%s）\n  还没有 IPv6 地址" % (c["name"], c["ip"]))
+            lines.append("• %s（%s）[%s]\n  还没有 IPv6 地址" % (c["name"], c["ip"], c["account"]))
     text = "IPv6 地址：\n\n" + "\n\n".join(lines)
     if any_missing:
         text += ("\n\n没有 IPv6 的机子，用 /ipv6 <名字> on 就能直接开启，"
@@ -1569,11 +1733,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data or ""
     await q.answer()
     if data.startswith("create_ok:"):
-        _, cores, mem = data.split(":")
+        _, alias, cores, mem = data.split(":")
+        acct = get_account(alias)
         cores, mem = int(cores), int(mem)
-        await q.edit_message_text("正在创建 %d 核 / %dGB 的实例…" % (cores, mem))
+        await q.edit_message_text("正在 %s 创建 %d 核 / %dGB 的实例…" % (alias, cores, mem))
         try:
-            inst, priv_path, ssh_user = await asyncio.to_thread(create_instance_sync, cores, mem)
+            inst, priv_path, ssh_user = await asyncio.to_thread(create_instance_sync, acct, cores, mem)
         except Exception as e:
             await q.edit_message_text("创建失败：%s" % short_err(e))
             return
@@ -1582,7 +1747,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for _ in range(12):
             await asyncio.sleep(5)
             try:
-                _insts = await asyncio.to_thread(list_instances_sync)
+                _insts = await asyncio.to_thread(list_instances_sync, acct)
                 for _c in _insts:
                     if _c["id"] == inst.id and _c["ip"] and _c["ip"] != "-":
                         pub_ip = _c["ip"]
@@ -1617,17 +1782,37 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 os.remove(priv_path)
             except FileNotFoundError:
                 pass
+    elif data.startswith("create_pick:"):
+        _, alias, cores_s, mem_s = data.split(":")
+        acct = get_account(alias)
+        cores = int(cores_s) if cores_s else None
+        mem = int(mem_s) if mem_s else None
+        if cores is None or mem is None:
+            try:
+                avail_cores, avail_mem = await _create_defaults(acct)
+            except Exception as e:
+                await q.edit_message_text("查实例失败：%s" % short_err(e))
+                return
+            cores = avail_cores
+            mem = min(6 * cores, avail_mem) if cores else 0
+        text, kb = await _create_confirm_view(acct, cores, mem)
+        if kb is None:
+            await q.edit_message_text(text)
+        else:
+            await q.edit_message_text(text, reply_markup=kb)
     elif data == "create_no":
         await q.edit_message_text("已取消创建。")
     elif data.startswith("delete_ok:"):
         token = data.split(":", 1)[1]
-        iid = PENDING_DELETES.pop(token, None)
-        if not iid:
+        d = PENDING_DELETES.pop(token, None)
+        if not d:
             await q.edit_message_text("这个确认已经失效了（机器人重启过或超时），请重新发 /delete 再确认一次。")
             return
+        acct = get_account(d["acct"])
+        iid = d["id"]
         await q.edit_message_text("正在删除实例…")
         try:
-            await asyncio.to_thread(terminate_sync, iid)
+            await asyncio.to_thread(terminate_sync, acct, iid)
         except Exception as e:
             await q.edit_message_text("删除失败：%s" % short_err(e))
             return
@@ -1642,7 +1827,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text("⏳ 正在更换 %s 的公网 IP…" % p["name"])
             try:
-                new_ip = await asyncio.to_thread(change_ip_sync, p["id"])
+                new_ip = await asyncio.to_thread(change_ip_sync, get_account(p["acct"]), p["id"])
             except Exception as e:
                 await q.edit_message_text("更换 IP 失败：%s" % short_err(e))
             else:
@@ -1684,10 +1869,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("⏳ 正在给 %s %s 500Mbps…\n\n%s" % (p["name"], verb, wait_note))
             try:
                 if p["action"] == "on":
-                    res = await asyncio.to_thread(speed500_enable_sync, p["id"])
+                    res = await asyncio.to_thread(speed500_enable_sync, get_account(p["acct"]), p["id"])
                     await q.edit_message_text("✅ %s 的 500Mbps 已开启\n\n出口 IP：%s" % (p["name"], res))
                 else:
-                    res = await asyncio.to_thread(speed500_disable_sync, p["id"])
+                    res = await asyncio.to_thread(speed500_disable_sync, get_account(p["acct"]), p["id"])
                     await q.edit_message_text("✅ %s 的 500Mbps 已关闭\n\n当前公网 IP：%s" % (p["name"], res))
             except Exception as e:
                 await q.edit_message_text("%s 500Mbps 失败：%s" % (verb, short_err(e)))
@@ -1703,29 +1888,51 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("⏳ 正在给 %s %s IPv6…" % (p["name"], verb))
             try:
                 if p["action"] == "on":
-                    addr = await asyncio.to_thread(enable_ipv6_sync, p["id"])
+                    addr = await asyncio.to_thread(enable_ipv6_sync, get_account(p["acct"]), p["id"])
                     await q.edit_message_text("✅ %s 的 IPv6 已开启\n\nIPv6：%s" % (p["name"], addr))
                 else:
-                    n = await asyncio.to_thread(disable_ipv6_sync, p["id"])
+                    n = await asyncio.to_thread(disable_ipv6_sync, get_account(p["acct"]), p["id"])
                     await q.edit_message_text("✅ %s 的 IPv6 已关闭（删除了 %d 个地址）。" % (p["name"], n))
             except Exception as e:
                 await q.edit_message_text("%s IPv6 失败：%s" % (verb, short_err(e)))
     elif data == "v6_no":
         await q.edit_message_text("已取消。")
-    elif data == "rt_ok":
-        await q.edit_message_text("⏳ 正在修复路由表、网关与安全列表…")
+    elif data.startswith("rt_pick:"):
+        alias = data.split(":", 1)[1]
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ 确认修复", callback_data="rt_ok:" + alias),
+            InlineKeyboardButton("❌ 取消", callback_data="rt_no"),
+        ]])
+        await q.edit_message_text(
+            "确认一键修复【%s】的路由表吗？\n\n会检查每个 VCN：没有互联网网关就新建一个，默认路由表补上 0.0.0.0/0 走网关，默认安全列表补上 0.0.0.0/0 全部放行。" % alias,
+            reply_markup=kb)
+    elif data.startswith("rt_ok:"):
+        alias = data.split(":", 1)[1]
+        acct = get_account(alias)
+        await q.edit_message_text("⏳ 正在修复【%s】的路由表、网关与安全列表…" % alias)
         try:
-            res = await asyncio.to_thread(routefix_sync)
-            await q.edit_message_text("✅ 路由表修复完成\n\n" + res)
+            res = await asyncio.to_thread(routefix_sync, acct)
+            await q.edit_message_text("✅ 【%s】路由表修复完成\n\n%s" % (alias, res))
         except Exception as e:
             await q.edit_message_text("修复失败：%s" % short_err(e))
     elif data == "rt_no":
         await q.edit_message_text("已取消。")
-    elif data == "op_ok":
-        await q.edit_message_text("⏳ 正在开放全部端口…")
+    elif data.startswith("op_pick:"):
+        alias = data.split(":", 1)[1]
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ 确认放行", callback_data="op_ok:" + alias),
+            InlineKeyboardButton("❌ 取消", callback_data="op_no"),
+        ]])
+        await q.edit_message_text(
+            "确认开放【%s】的全部端口吗？\n\n⚠️ 会把该账号所有安全列表的出入站规则替换成 0.0.0.0/0 与 ::/0 全部放行，原来的自定义规则会被覆盖。" % alias,
+            reply_markup=kb)
+    elif data.startswith("op_ok:"):
+        alias = data.split(":", 1)[1]
+        acct = get_account(alias)
+        await q.edit_message_text("⏳ 正在开放【%s】的全部端口…" % alias)
         try:
-            n = await asyncio.to_thread(openports_sync)
-            await q.edit_message_text("✅ 已开放全部端口\n\n共更新 %d 个安全列表（出入站 0.0.0.0/0 与 ::/0 全部放行）。" % n)
+            n = await asyncio.to_thread(openports_sync, acct)
+            await q.edit_message_text("✅ 【%s】已开放全部端口\n\n共更新 %d 个安全列表（出入站 0.0.0.0/0 与 ::/0 全部放行）。" % (alias, n))
         except Exception as e:
             await q.edit_message_text("放行失败：%s" % short_err(e))
     elif data == "op_no":
@@ -1751,7 +1958,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text("⏳ 正在分离引导卷 %s…" % p["name"])
             try:
-                await asyncio.to_thread(detach_volume_sync, p["attachment_id"])
+                await asyncio.to_thread(detach_volume_sync, get_account(p["acct"]), p["attachment_id"])
                 await q.edit_message_text("✅ 引导卷 %s 已分离。" % p["name"])
             except Exception as e:
                 await q.edit_message_text("分离失败：%s\n\n如果机子还在运行，先用 /stop 关机再分离。" % short_err(e))
@@ -1776,7 +1983,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text("⏳ 正在删除引导卷 %s…" % p["name"])
             try:
-                await asyncio.to_thread(delete_volume_sync, p["id"])
+                await asyncio.to_thread(delete_volume_sync, get_account(p["acct"]), p["id"])
                 await q.edit_message_text("✅ 引导卷 %s 已删除。" % p["name"])
             except Exception as e:
                 await q.edit_message_text("删除失败：%s" % short_err(e))
@@ -1791,7 +1998,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text("⏳ 正在把引导卷 %s 扩到 %dGB…" % (p["name"], size))
             try:
-                await asyncio.to_thread(expand_volume_sync, p["id"], size)
+                await asyncio.to_thread(expand_volume_sync, get_account(p["acct"]), p["id"], size)
                 await q.edit_message_text(
                     "✅ 引导卷 %s 已扩到 %dGB。\n\n注意：系统盘扩容后，系统里还要自己扩分区才能用上（Ubuntu 用 growpart + resize2fs）。" % (p["name"], size))
             except Exception as e:
@@ -1802,46 +2009,57 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("🔙 取消", callback_data="vol_list"),
         ]])
         await q.edit_message_text(
-            "确认清理全部闲置引导卷吗？\n\n会删除所有未挂载且状态为 AVAILABLE 的引导卷，删了就没了。",
+            "确认清理全部账号的闲置引导卷吗？\n\n会删除三个账号下所有未挂载且状态为 AVAILABLE 的引导卷，删了就没了。",
             reply_markup=kb)
     elif data == "vol_clean_ok":
-        await q.edit_message_text("⏳ 正在清理闲置引导卷…")
+        await q.edit_message_text("⏳ 正在清理各账号闲置引导卷…")
         try:
-            n = await asyncio.to_thread(clean_volumes_sync)
-            await q.edit_message_text("✅ 清理完成，共删除 %d 个闲置引导卷。" % n)
+            total = 0
+            parts = []
+            for acct in ACCOUNTS:
+                n = await asyncio.to_thread(clean_volumes_sync, acct)
+                total += n
+                parts.append("%s：%d 个" % (acct["alias"], n))
+            await q.edit_message_text("✅ 清理完成，共删除 %d 个闲置引导卷。\n%s" % (total, "；".join(parts)))
         except Exception as e:
             await q.edit_message_text("清理失败：%s" % short_err(e))
-    elif data == "q_inj":
+    elif data.startswith("q_inj:"):
+        alias = data.split(":", 1)[1]
         kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🛡️ 确认注入", callback_data="q_inj_ok"),
+            InlineKeyboardButton("🛡️ 确认注入", callback_data="q_inj_ok:" + alias),
             InlineKeyboardButton("🔙 取消", callback_data="q_no"),
         ]])
         await q.edit_message_text(
-            "确认注入防扣费配额吗？\n\n会创建一条 Strict_Always_Free_Quota 策略：只允许免费层资源（A1 4核/24G、200GB 存储等），其他付费资源会被配额拦住。",
+            "确认给【%s】注入防扣费配额吗？\n\n会创建一条 Strict_Always_Free_Quota 策略：只允许免费层资源（A1 4核/24G、200GB 存储等），其他付费资源会被配额拦住。" % alias,
             reply_markup=kb)
-    elif data == "q_inj_ok":
-        await q.edit_message_text("⏳ 正在注入防扣费配额…")
+    elif data.startswith("q_inj_ok:"):
+        alias = data.split(":", 1)[1]
+        acct = get_account(alias)
+        await q.edit_message_text("⏳ 正在给【%s】注入防扣费配额…" % alias)
         try:
-            await asyncio.to_thread(quota_inject_sync)
-            await q.edit_message_text("✅ 防扣费配额已注入。\n\n现在只允许免费层资源，其他付费资源会被配额拦住。")
+            await asyncio.to_thread(quota_inject_sync, acct)
+            await q.edit_message_text("✅ 【%s】防扣费配额已注入。\n\n现在只允许免费层资源，其他付费资源会被配额拦住。" % alias)
         except Exception as e:
             await q.edit_message_text("注入失败：%s" % short_err(e))
-    elif data == "q_del":
+    elif data.startswith("q_del:"):
+        alias = data.split(":", 1)[1]
         kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔓 确认解除", callback_data="q_del_ok"),
+            InlineKeyboardButton("🔓 确认解除", callback_data="q_del_ok:" + alias),
             InlineKeyboardButton("🔙 取消", callback_data="q_no"),
         ]])
         await q.edit_message_text(
-            "确认解除配额锁定吗？\n\n解除后，付费资源不再被配额拦住，有意外扣费的风险。",
+            "确认解除【%s】的配额锁定吗？\n\n解除后，付费资源不再被配额拦住，有意外扣费的风险。" % alias,
             reply_markup=kb)
-    elif data == "q_del_ok":
-        await q.edit_message_text("⏳ 正在解除配额锁定…")
+    elif data.startswith("q_del_ok:"):
+        alias = data.split(":", 1)[1]
+        acct = get_account(alias)
+        await q.edit_message_text("⏳ 正在解除【%s】的配额锁定…" % alias)
         try:
-            ok = await asyncio.to_thread(quota_delete_sync)
+            ok = await asyncio.to_thread(quota_delete_sync, acct)
             if ok:
-                await q.edit_message_text("✅ 配额锁定已解除。")
+                await q.edit_message_text("✅ 【%s】配额锁定已解除。" % alias)
             else:
-                await q.edit_message_text("配额策略本来就不存在，无需解除。")
+                await q.edit_message_text("【%s】的配额策略本来就不存在，无需解除。" % alias)
         except Exception as e:
             await q.edit_message_text("解除失败：%s" % short_err(e))
     elif data == "q_no":
